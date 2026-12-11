@@ -20,11 +20,15 @@ asks OMC for one value every second and tells the pages when the answers stop.
 """
 import asyncio
 import collections
+import hmac
+import http
 import json
 import logging
 import os
+import re
 import socket
 import struct
+import urllib.parse
 
 import websockets
 
@@ -34,9 +38,92 @@ WS_HOST = os.environ.get('BRIDGE_HOST', '127.0.0.1')
 WS_PORT = int(os.environ.get('BRIDGE_PORT', '8081'))
 POLL_HZ = float(os.environ.get('BRIDGE_POLL_HZ', '12'))
 HEALTH_S = 3.0              # no datagram from OMC for this long: OMC is not answering
+BRIDGE_TOKEN = os.environ.get('BRIDGE_TOKEN', '')
+BRIDGE_ALLOWED_ORIGINS = os.environ.get('BRIDGE_ALLOWED_ORIGINS', '')
+MAX_KEYS = 4096             # cap on cached values, pending reads, and outbound batch queue
+PATH_RE = re.compile(r'\A[A-Za-z0-9_.-]{1,64}\Z')
+LOOPBACK_ORIGIN_RE = re.compile(r'\Ahttps?://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]{1,5})?\Z')
 
 log = logging.getLogger('omc-surface-simulator-bridge')
 VEGAS_OUT = ('inv', 'inv_end', 'in', 'op', 'start')   # what a page may send to OMC's /vegas
+
+
+def validate_path(p):
+    if not isinstance(p, str) or not PATH_RE.match(p):
+        raise ValueError('invalid osc path')
+    return p
+
+
+def validate_index(i):
+    idx = int(i)
+    if idx < 0 or idx > 65535:
+        raise ValueError('invalid osc index')
+    return idx
+
+
+def is_allowed_origin(origin, allowed_env=None):
+    if not origin:
+        return True
+    if allowed_env is None:
+        allowed_env = BRIDGE_ALLOWED_ORIGINS
+    if allowed_env.strip():
+        allowed = {o.strip() for o in allowed_env.split(',') if o.strip()}
+        return origin in allowed
+    m = LOOPBACK_ORIGIN_RE.match(origin)
+    if not m:
+        return False
+    port_part = m.group(2)
+    if port_part:
+        port = int(port_part[1:])
+        if port < 1 or port > 65535:
+            return False
+    return True
+
+
+def _single_header(headers, name):
+    """Return (ok, value): ok=False if duplicate headers exist."""
+    if not headers:
+        return True, ''
+    if hasattr(headers, 'get_all'):
+        vals = headers.get_all(name)
+        if len(vals) > 1:
+            return False, ''
+        return True, (vals[0] if vals else '')
+    try:
+        return True, headers.get(name, '')
+    except LookupError:
+        return False, ''
+
+
+def check_auth_token(headers, path_with_query, expected_token=None):
+    if expected_token is None:
+        expected_token = BRIDGE_TOKEN
+    if not expected_token:
+        return True
+    ok_auth, auth = _single_header(headers, 'Authorization')
+    ok_hdr, hdr_tok = _single_header(headers, 'X-OMC-Bridge-Token')
+    if not ok_auth or not ok_hdr:
+        return False
+    if auth.startswith('Bearer '):
+        cand = auth[7:].strip()
+        if hmac.compare_digest(cand, expected_token):
+            return True
+    if hdr_tok and hmac.compare_digest(hdr_tok, expected_token):
+        return True
+    parsed = urllib.parse.urlsplit(path_with_query or '')
+    qs = urllib.parse.parse_qs(parsed.query)
+    for cand in qs.get('token', []):
+        if hmac.compare_digest(cand, expected_token):
+            return True
+    return False
+
+
+def build_origins(allowed_env=None):
+    if allowed_env is None:
+        allowed_env = BRIDGE_ALLOWED_ORIGINS
+    if allowed_env.strip():
+        return [o.strip() for o in allowed_env.split(',') if o.strip()] + [None]
+    return [LOOPBACK_ORIGIN_RE, None]
 
 
 # ---- OSC (just what OMC speaks: "f" and "s" arguments)
@@ -83,9 +170,9 @@ class Bridge(asyncio.DatagramProtocol):
     def __init__(self):
         self.transport = None
         self.clients = set()
-        self.values = {}            # (path, index) -> value
+        self.values = collections.OrderedDict()   # (path, index) -> value (bounded to MAX_KEYS)
         self.poll = {}              # websocket -> set of (path, index)
-        self.pending = []
+        self.pending = collections.deque(maxlen=MAX_KEYS)
         # reads are paced: OMC drains its socket at a fixed rate, and a burst of reads (a page
         # loading or changing banks asks for hundreds of values) must not overflow it and push a
         # key press off the end. Writes go out at once; reads queue, de-duplicated.
@@ -112,19 +199,27 @@ class Bridge(asyncio.DatagramProtocol):
                 websockets.broadcast(list(self.clients), json.dumps({'vegas': [address, values]}))
             return
         parts = address.strip('/').split('/')
-        if len(parts) != 3 or parts[0] != 'set' or not values or not parts[2].isdigit():
+        if len(parts) != 3 or parts[0] != 'set' or not values or not (parts[2].isascii() and parts[2].isdigit()) or not PATH_RE.match(parts[1]):
+            return
+        try:
+            idx = validate_index(parts[2])
+        except ValueError:
             return
         self.last_rx = asyncio.get_running_loop().time()
         v = values[0]
         if isinstance(v, float):
             v = round(v, 4)
-        key = (parts[1], int(parts[2]))
+        key = (parts[1], idx)
+        if key not in self.values and len(self.values) >= MAX_KEYS:
+            self.values.popitem(last=False)
         self.values[key] = v
         self.pending.append([key[0], key[1], v])
 
     def read(self, p, i):
-        k = (str(p), int(i))
+        k = (validate_path(p), validate_index(i))
         if k not in self.reads:
+            if len(self.reads) >= MAX_KEYS:
+                self.reads.popitem(last=False)
             self.reads[k] = True
 
     async def read_loop(self):
@@ -135,24 +230,27 @@ class Bridge(asyncio.DatagramProtocol):
                 self.send('get', p, i)
 
     def send(self, op, p, i, v=None):
+        p = validate_path(p)
+        idx = validate_index(i)
         if v is None:
-            msg = osc_message(f'/{op}/{p}/{int(i)}')
+            msg = osc_message(f'/{op}/{p}/{idx}')
         elif isinstance(v, str):
-            msg = osc_message(f'/{op}/{p}/{int(i)}', 's', v)
+            msg = osc_message(f'/{op}/{p}/{idx}', 's', v)
         else:
-            msg = osc_message(f'/{op}/{p}/{int(i)}', 'f', float(v))
+            msg = osc_message(f'/{op}/{p}/{idx}', 'f', float(v))
         self.transport.sendto(msg, OMC)
 
     async def flush_loop(self):
         while True:
             await asyncio.sleep(0.03)
             if self.pending and self.clients:
-                batch, self.pending = self.pending, []
+                batch = list(self.pending)
+                self.pending.clear()
                 text = json.dumps({'u': batch})
                 # broadcast does not wait for slow clients (one stalled browser must not stop the rest)
                 websockets.broadcast(list(self.clients), text)
             elif not self.clients:
-                self.pending = []
+                self.pending.clear()
 
     async def health_loop(self):
         # OMC answers every read: one a second shows whether it is listening at all
@@ -175,6 +273,14 @@ class Bridge(asyncio.DatagramProtocol):
                 items |= s
             for p, i in items:
                 self.read(p, i)
+
+    def process_request(self, connection, request):
+        ok_orig, origin = _single_header(request.headers, 'Origin')
+        if not ok_orig or (origin and not is_allowed_origin(origin)):
+            return connection.respond(http.HTTPStatus.FORBIDDEN, 'Forbidden origin\n')
+        if not check_auth_token(request.headers, request.path):
+            return connection.respond(http.HTTPStatus.UNAUTHORIZED, 'Unauthorized\n')
+        return None
 
     async def handle(self, ws):
         self.clients.add(ws)
@@ -217,7 +323,7 @@ class Bridge(asyncio.DatagramProtocol):
                 raise ValueError('bad vegas message')
             self.transport.sendto(osc_message('/vegas/' + a, f, *v), OMC)
         elif op == 'poll':
-            self.poll[ws] = {(str(p), int(i)) for p, i in m.get('items', [])[:400]}
+            self.poll[ws] = {(validate_path(p), validate_index(i)) for p, i in m.get('items', [])[:400]}
 
 async def main():
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(name)s %(message)s')
@@ -233,7 +339,14 @@ async def main():
     asyncio.create_task(bridge.poll_loop())
     asyncio.create_task(bridge.read_loop())
     asyncio.create_task(bridge.health_loop())
-    async with websockets.serve(bridge.handle, WS_HOST, WS_PORT, max_size=2 ** 20):
+    async with websockets.serve(
+        bridge.handle,
+        WS_HOST,
+        WS_PORT,
+        max_size=2 ** 20,
+        origins=build_origins(),
+        process_request=bridge.process_request,
+    ):
         log.info('bridge ws://%s:%d <-> osc %s:%d (feed :%d)', WS_HOST, WS_PORT, OMC[0], OMC[1], LISTEN_PORT)
         await asyncio.Future()
 
