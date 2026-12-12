@@ -23,8 +23,16 @@ const Vegas = (() => {
   const FRAME_MS = 40;
   const TAU = 6.283185307179586, PI = 3.141592653589793;
   const KINDS = ['fader', 'button', 'led', 'encoder', 'meter', 'lcd', 'screen'];
-  const PATTERNS = ['wave', 'chase', 'rainbow', 'cascade', 'dance'];
+  const PATTERNS = ['WAVE', 'CHASE', 'RAINBOW', 'CASCADE', 'DANCE', 'VEGAS'];
   const frac = (v) => v - Math.floor(v);
+  // Vegas Mix (src/vegas.cpp): the same 32-bit unsigned mix
+  function mix(a, b) {
+    let h = (Math.imul(a, 2654435761) ^ Math.imul(b, 2246822519)) >>> 0;
+    h = (h ^ (h >>> 15)) >>> 0; h = Math.imul(h, 2246822519) >>> 0;
+    h = (h ^ (h >>> 13)) >>> 0; h = Math.imul(h, 3266489917) >>> 0;
+    return (h ^ (h >>> 16)) >>> 0;
+  }
+  const BACKLIGHTS = [0xFF0000, 0x00FF00, 0x0000FF, 0xFFFF00, 0x00FFFF, 0xFF00FF, 0xFFFFFF];
 
   function hue(h) {
     const h6 = frac(h) * 6, i = Math.floor(h6) % 6, f = h6 - Math.floor(h6), q = 1 - f;
@@ -57,13 +65,22 @@ const Vegas = (() => {
         level = 0.5 + 0.45 * Math.sin(TAU * (t * 0.7 + odd * 0.5 + Math.floor(k / 2) * 0.08));
         on = level > 0.5; colour = odd ? [255, 48, 192] : [32, 208, 255]; break;
       }
+      case 5: { // vegas
+        const id = ((Math.round(x * 65535) << 16) ^ Math.round(y * 65535)) >>> 0;
+        const half = 3 + mix(id, 1) % 2;
+        on = kind === 5 || Math.floor(((frame + mix(id, 2)) >>> 0) / half) % 2 === 1;
+        level = kind === 0 ? 0.5 + 0.5 * Math.sin(TAU * (t / 7 - x))
+                           : 0.5 - 0.5 * Math.cos(TAU * ((frame % 30) / 30 + (mix(id, 3) % 1000) / 1000));
+        const c = BACKLIGHTS[mix(id, Math.floor((frame + mix(id, 4) % 10) / 10)) % 7];
+        colour = [(c >> 16) & 255, (c >> 8) & 255, c & 255]; break;
+      }
     }
     return { level, on, colour };
   }
 
   if (typeof window === 'undefined') return { render, hue };   // node: the shared-render test
 
-  const st = { mode: 0, pattern: 2, speed: 1, prompt: '', drive: new Map(), elems: [], byEl: new Map(), motors: new Map() };
+  const st = { mode: 0, pattern: 5, speed: 1, prompt: '', drive: new Map(), elems: [], byEl: new Map(), motors: new Map() };
   const stuck = new URLSearchParams(location.search).get('vegasStuck');
   const rgb = (c) => `rgb(${c[0]},${c[1]},${c[2]})`;
   const hex = (n) => [(n >> 16) & 255, (n >> 8) & 255, n & 255];
